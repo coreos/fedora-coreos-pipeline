@@ -281,7 +281,20 @@ lock(resource: "build-${params.STREAM}") {
             parent_arg = "--parent-build ${parent_version}"
         }
 
+        def buildID = null
         if (build_in_konflux) {
+            // Like `cosa build ostree`, compute the build ID upfront and
+            // skip the Konflux build and import if it already exists.
+            def konflux_build_exists = false
+            if (should_use_versionary()) {
+                def container_file = stream_info.get('container_file') ? "--file ${stream_info.get('container_file')}" : ""
+                buildID = shwrapCapture("cosa build --compute-version-only --versionary ${container_file}")
+                if (utils.pathExists("builds/${buildID}/${basearch}")) {
+                    echo "Build ${buildID} (${basearch}) already exists; skipping Konflux build and import"
+                    konflux_build_exists = true
+                }
+            }
+
             // Check for existing Konflux snapshot or trigger a new build
             stage('Build in Konflux') {
                 def component_name = stream_info.konflux_application
@@ -325,13 +338,15 @@ lock(resource: "build-${params.STREAM}") {
                 echo "Konflux build completed. Snapshot: ${konflux_snapshot}, Container image: ${konflux_oci_image}, Commit: ${src_config_commit}"
             }
 
-            stage("Import Konflux image") {
-                def result = pipeutils.import_konflux_oci_image(
-                    oci_image: konflux_oci_image,
-                    konflux_config: konflux,
-                    parent_arg: parent_arg,
-                    stream: params.STREAM
-                )
+            if (!konflux_build_exists) {
+                stage("Import Konflux image") {
+                    def result = pipeutils.import_konflux_oci_image(
+                        oci_image: konflux_oci_image,
+                        konflux_config: konflux,
+                        parent_arg: parent_arg,
+                        stream: params.STREAM
+                    )
+                }
             }
         } else {
             // fetch from repos for the current build
@@ -370,9 +385,9 @@ lock(resource: "build-${params.STREAM}") {
                     """)
                 }
             }
+            buildID = shwrapCapture("readlink builds/latest")
         }
 
-        def buildID = shwrapCapture("readlink builds/latest")
         if (prevBuildID == buildID) {
             currentBuild.result = 'SUCCESS'
             currentBuild.description = "${build_description} 💤 (no new build)"
