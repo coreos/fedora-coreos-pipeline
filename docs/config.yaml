@@ -76,9 +76,12 @@ streams:
       # OPTIONAL: Whether to skip building ostree in the build pipeline.
       # The build would be imported using `cosa import` with the specified image uri.
       import_oci_image: quay.io/coreos-devel/fedora-coreos:rawhide
-      # OPTIONAL: Trigger a Konflux build and import the resulting image.
-      # When enabled, the build pipeline will trigger a Konflux PipelineRun,
-      # wait for it to complete, and import the resulting container image.
+      # OPTIONAL: Build in Konflux and import the resulting image.
+      # Pull already existing builds from Konflux or wait for in-flight builds.
+      # Triggers a fresh build in Konflux if :
+      #   - FORCE is set
+      #   - no available snapshot for the component exist
+      #   - the latest PipelineRun/build failed
       # Requires `konflux_application` to be set and top-level `konflux` config.
       # Default: false
       build_in_konflux: true
