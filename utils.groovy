@@ -1242,6 +1242,97 @@ def ensure_konflux_login(konflux_config) {
     }
 }
 
+// Get the validated Konflux Snapshot to import for a component.
+//
+// Reuse the latest one built from a push, unless a newer build is in
+// progress, in which case wait for it. Trigger a build of the branch HEAD
+// if `force` is set, if there is no Snapshot yet, or if the latest build
+// failed. In the latter case, rebuilding the HEAD is equivalent to retrying
+// the failed build: had any later commit touched files relevant to the
+// component, it would have triggered a newer on-push build, so the
+// component's files are identical in both commits.
+//
+// Parameters:
+//   konflux_config:  map -- Konflux configuration (api_url, kubearchive_url, namespace, token_credential)
+//   component_name:  string -- Name of the Konflux component
+//   head_commit:     string -- Source config branch HEAD commit SHA
+//   force:           boolean -- Always trigger a build of the HEAD (optional)
+//
+// Returns a map with:
+//   - name:            string -- Snapshot name
+//   - container_image: string -- Container image URL with digest
+//   - commit_sha:      string -- Source commit SHA
+def get_konflux_snapshot(Map params) {
+    def konflux_config = params.konflux_config
+    def component_name = params.component_name
+    def head_commit = params.head_commit
+
+    if (params.force) {
+        echo "FORCE is set: triggering a Konflux build of ${head_commit}"
+        return trigger_and_wait_for_konflux_build(
+            konflux_config: konflux_config,
+            component_name: component_name,
+            commit_sha: head_commit
+        )
+    }
+
+    def ref_snapshot = find_latest_validated_push_snapshot(
+        konflux_config: konflux_config,
+        component_name: component_name
+    )
+    if (!ref_snapshot.found) {
+        echo "No validated Konflux snapshot yet: triggering a Konflux build of ${head_commit}"
+        return trigger_and_wait_for_konflux_build(
+            konflux_config: konflux_config,
+            component_name: component_name,
+            commit_sha: head_commit
+        )
+    }
+
+    def latest_run = find_latest_push_pipelinerun(
+        konflux_config: konflux_config,
+        component_name: component_name,
+        since: ref_snapshot.timestamp,
+        exclude: ref_snapshot.build_pipelinerun
+    )
+    if (!latest_run.found) {
+        echo "No Konflux build since snapshot ${ref_snapshot.name}: reusing it"
+        return ref_snapshot
+    }
+    if (latest_run.status == "Failed") {
+        echo "Latest Konflux build ${latest_run.name} of ${latest_run.commit_sha} failed: triggering a Konflux build of ${head_commit}"
+        return trigger_and_wait_for_konflux_build(
+            konflux_config: konflux_config,
+            component_name: component_name,
+            commit_sha: head_commit
+        )
+    }
+    echo "Waiting for latest Konflux build ${latest_run.name} of ${latest_run.commit_sha}"
+    return wait_for_konflux_pipelinerun(
+        konflux_config: konflux_config,
+        component_name: component_name,
+        pipelinerun_name: latest_run.name
+    )
+}
+
+// Trigger a Konflux build of a component and wait for its Snapshot.
+//
+// Parameters:
+//   konflux_config:  map -- Konflux configuration (api_url, namespace, token_credential)
+//   component_name:  string -- Name of the Konflux component
+//   commit_sha:      string -- Source commit SHA expected to be built
+//
+// Returns the map returned by `wait_for_konflux_pipelinerun()`.
+def trigger_and_wait_for_konflux_build(Map params) {
+    def trigger_result = trigger_konflux_build(params.konflux_config, params.component_name)
+    return wait_for_konflux_pipelinerun(
+        konflux_config: params.konflux_config,
+        component_name: params.component_name,
+        trigger_time: trigger_result.trigger_time,
+        commit_sha: params.commit_sha
+    )
+}
+
 // Find the latest validated Konflux Snapshot built from a push to the
 // source config branch.
 //
