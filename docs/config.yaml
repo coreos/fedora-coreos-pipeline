@@ -363,6 +363,9 @@ misc:
 konflux:
   # REQUIRED: Konflux API server URL
   api_url: https://api.kflux-fedora-01.84db.p1.openshiftapps.com:6443
+  # REQUIRED: KubeArchive API server URL of the Konflux cluster, used to look
+  # up PipelineRuns which were pruned from the cluster
+  kubearchive_url: https://kubearchive-api-server-product-kubearchive.apps.kflux-fedora-01.84db.p1.openshiftapps.com
   # REQUIRED: Konflux namespace/tenant
   namespace: coreos-tenant
   # REQUIRED: Jenkins credential ID for Konflux API token

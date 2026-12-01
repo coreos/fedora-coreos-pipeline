@@ -1200,6 +1200,7 @@ def validate_konflux_config(pipecfg, stream_info, stream) {
     def konflux = pipecfg.konflux ?: [:]
     def required_konflux_config = [
         "api_url",
+        "kubearchive_url",
         "namespace",
         "token_credential",
     ]
