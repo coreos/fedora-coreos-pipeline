@@ -1242,6 +1242,212 @@ def ensure_konflux_login(konflux_config) {
     }
 }
 
+// Find the latest validated Konflux Snapshot built from a push to the
+// source config branch.
+//
+// On-push PipelineRuns are triggered by Pipelines as Code only when a push
+// touches files relevant to the component, so the latest validated Snapshot
+// from a push (or from a manual `incoming` trigger) reflects the latest
+// relevant source config content for the component.
+//
+// Parameters:
+//   konflux_config:  map -- Konflux configuration (api_url, kubearchive_url, namespace, token_credential)
+//   component_name:  string -- Name of the Konflux component
+//
+// Returns a map with:
+//   - found:             boolean -- true if a validated snapshot exists
+//   - name:              string -- Snapshot name (if found)
+//   - container_image:   string -- Container image URL with digest (if found)
+//   - commit_sha:        string -- Source commit SHA (if found)
+//   - build_pipelinerun: string -- Name of the PipelineRun which built it (if found)
+//   - timestamp:         string -- ISO creation timestamp of the build PipelineRun
+//                                  if it is still in the cluster or in KubeArchive,
+//                                  or else of the Snapshot (if found)
+def find_latest_validated_push_snapshot(Map params) {
+    def konflux_config = params.konflux_config
+    def component_name = params.component_name
+
+    ensure_konflux_login(konflux_config)
+
+    def result
+    withEnv([
+        "KUBECONFIG=${KONFLUX_KUBECONFIG}",
+        "KUBECTL_PLUGIN_KA_HOST=${konflux_config.kubearchive_url}",
+        "KONFLUX_NAMESPACE=${konflux_config.namespace}",
+        "KONFLUX_COMPONENT=${component_name}",
+    ]) {
+        def snapshot_json = shwrapCapture('''
+            oc get snapshots \
+                --namespace="${KONFLUX_NAMESPACE}" \
+                --selector="appstudio.openshift.io/component=${KONFLUX_COMPONENT},pac.test.appstudio.openshift.io/event-type in (push,incoming)" \
+                --output=json | \
+            jq -ec --arg component "${KONFLUX_COMPONENT}" '
+                # Filter for validated snapshots (AppStudioTestSucceeded: True)
+                [.items[] | select(
+                    .status.conditions != null and
+                    any(.status.conditions[]; .type == "AppStudioTestSucceeded" and .status == "True")
+                )]
+                | sort_by(.metadata.creationTimestamp)
+                | last
+                | if . == null then
+                    {found: false}
+                  else
+                    {
+                      found: true,
+                      name: .metadata.name,
+                      commit_sha: .metadata.annotations["build.appstudio.redhat.com/commit_sha"],
+                      container_image: (
+                        .spec.components[]
+                        | select(.name == $component)
+                        | .containerImage
+                      ),
+                      build_pipelinerun: (.metadata.labels["appstudio.openshift.io/build-pipelinerun"] // ""),
+                      timestamp: .metadata.creationTimestamp
+                    }
+                  end
+            '
+        ''')
+        result = readJSON(text: snapshot_json)
+
+        if (result.found && result.build_pipelinerun) {
+            // Prefer the creation time of the build PipelineRun so that we
+            // don't miss PipelineRuns created while it was running. It is
+            // pruned from the cluster shortly after it completes, so look
+            // it up in KubeArchive too.
+            def pipelinerun_created = shwrapCapture("""
+                oc ka get pipelineruns ${result.build_pipelinerun} \
+                    --namespace="\${KONFLUX_NAMESPACE}" \
+                    --output=json 2>/dev/null | \
+                jq -er '.items[0].metadata.creationTimestamp' 2>/dev/null || true
+            """)
+            if (pipelinerun_created) {
+                result.timestamp = pipelinerun_created
+            }
+        }
+    }
+
+    if (result.found) {
+        echo "Found latest validated Konflux snapshot: ${result.name} for commit ${result.commit_sha}"
+    } else {
+        echo "No validated Konflux snapshot found for component ${component_name}"
+    }
+
+    return result
+}
+
+// Find the most recent push or incoming build PipelineRun of a Konflux
+// component created after a given time.
+//
+// Only the most recent PipelineRun matters: it builds a source config
+// content which includes all the changes of the previous ones.
+//
+// PipelineRuns are pruned from the cluster shortly after they complete, so
+// they are looked up in KubeArchive too. Otherwise, a PipelineRun which
+// failed without producing a Snapshot would go unnoticed.
+//
+// Parameters:
+//   konflux_config:  map -- Konflux configuration (api_url, kubearchive_url, namespace, token_credential)
+//   component_name:  string -- Name of the Konflux component
+//   since:           string -- ISO timestamp; only PipelineRuns created after it are considered
+//   exclude:         string -- Name of a PipelineRun to ignore (optional)
+//
+// Returns a map with:
+//   - found:       boolean -- true if such a PipelineRun exists
+//   - name:        string -- PipelineRun name (if found)
+//   - commit_sha:  string -- Source commit SHA (if found)
+//   - status:      string -- one of "Pending", "Running", "Succeeded" or "Failed"
+//                            (if found). A PipelineRun which succeeded but whose
+//                            Snapshot failed validation is reported as "Failed",
+//                            and one whose Snapshot is not validated yet as "Running".
+def find_latest_push_pipelinerun(Map params) {
+    def konflux_config = params.konflux_config
+    def component_name = params.component_name
+    def since = params.since
+    def exclude = params.exclude ?: ""
+
+    ensure_konflux_login(konflux_config)
+
+    def result
+    withEnv([
+        "KUBECONFIG=${KONFLUX_KUBECONFIG}",
+        "KUBECTL_PLUGIN_KA_HOST=${konflux_config.kubearchive_url}",
+        "KONFLUX_NAMESPACE=${konflux_config.namespace}",
+        "KONFLUX_COMPONENT=${component_name}",
+        "SINCE=${since}",
+        "EXCLUDE=${exclude}",
+    ]) {
+        def pipelinerun_json = shwrapCapture('''
+            if ! pipelineruns=$(oc ka get pipelineruns \
+                    --namespace="${KONFLUX_NAMESPACE}" \
+                    --selector="appstudio.openshift.io/component=${KONFLUX_COMPONENT},pipelines.appstudio.openshift.io/type=build,pipelinesascode.tekton.dev/event-type in (push,incoming)" \
+                    --after="${SINCE}" \
+                    --limit=0 \
+                    --output=json); then
+                # `oc ka get` fails when nothing matches, and prints its
+                # errors on stdout
+                case "${pipelineruns}" in
+                    *"no resources found"*) pipelineruns='{"items": []}' ;;
+                    *) echo "${pipelineruns}" >&2; exit 1 ;;
+                esac
+            fi
+            echo "${pipelineruns}" | \
+            jq -ec --arg since "${SINCE}" --arg exclude "${EXCLUDE}" '
+                # `--after` only filters the archived PipelineRuns
+                [.items[] | select(
+                    .metadata.creationTimestamp > $since and
+                    .metadata.name != $exclude
+                )]
+                | sort_by(.metadata.creationTimestamp)
+                | last
+                | if . == null then
+                    {found: false}
+                  else
+                    {
+                      found: true,
+                      name: .metadata.name,
+                      commit_sha: .metadata.labels["pipelinesascode.tekton.dev/sha"],
+                      status: (
+                        if .status.conditions == null then "Running"
+                        elif any(.status.conditions[]; .type == "Succeeded" and .status == "True") then "Succeeded"
+                        elif any(.status.conditions[]; .type == "Succeeded" and .status == "False") then "Failed"
+                        elif any(.status.conditions[]; .type == "Succeeded" and .status == "Unknown" and .reason == "PipelineRunPending") then "Pending"
+                        else "Running"
+                        end
+                      )
+                    }
+                  end
+            '
+        ''')
+        result = readJSON(text: pipelinerun_json)
+
+        if (result.found && result.status == "Succeeded") {
+            def snapshot_status = shwrapCapture("""
+                oc get snapshots \
+                    --namespace="\${KONFLUX_NAMESPACE}" \
+                    --selector="appstudio.openshift.io/build-pipelinerun=${result.name}" \
+                    --output=json | \\
+                jq -er '
+                    .items[0]
+                    | if . == null or .status.conditions == null then "Running"
+                      elif any(.status.conditions[]; .type == "AppStudioTestSucceeded" and .status == "True") then "Succeeded"
+                      elif any(.status.conditions[]; .type == "AppStudioTestSucceeded" and .status == "False") then "Failed"
+                      else "Running"
+                      end
+                '
+            """)
+            result.status = snapshot_status
+        }
+    }
+
+    if (result.found) {
+        echo "Found latest Konflux build PipelineRun: ${result.name} for commit ${result.commit_sha} (status: ${result.status})"
+    } else {
+        echo "No Konflux build PipelineRun found for component ${component_name} since ${since}"
+    }
+
+    return result
+}
+
 // Trigger a Konflux build by annotating the component.
 //
 // Parameters:
