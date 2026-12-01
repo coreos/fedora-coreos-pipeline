@@ -1352,11 +1352,17 @@ def find_validated_konflux_snapshot(Map params) {
 
 // Wait for a Konflux PipelineRun to complete.
 //
+// Either track a known PipelineRun by name, or discover the `incoming`
+// PipelineRun resulting from `trigger_konflux_build()`.
+//
 // Parameters:
 //   konflux_config:       map -- Konflux configuration (api_url, namespace, token_credential)
 //   component_name:       string -- Name of the Konflux component
+//   pipelinerun_name:     string -- Name of the PipelineRun to track (optional)
 //   trigger_time:         string -- ISO timestamp to filter PipelineRuns created after this time
-//   commit_sha:           string -- Source commit SHA to filter PipelineRuns (required)
+//                                   (required if pipelinerun_name is not set)
+//   commit_sha:           string -- Source commit SHA to filter PipelineRuns
+//                                   (required if pipelinerun_name is not set)
 //
 // Returns a map with:
 //   - name:            PipelineRun name
@@ -1376,7 +1382,7 @@ def wait_for_konflux_pipelinerun(Map params) {
     def result
     def timeout_ms = timeout_mins * 60 * 1000
     def start_time = System.currentTimeMillis()
-    def pipelinerun_name = ""  // Will be set once discovered
+    def pipelinerun_name = params.pipelinerun_name ?: ""  // Will be set once discovered
     def snapshot_name = ""     // Will be set once discovered
 
     withEnv([
