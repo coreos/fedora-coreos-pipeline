@@ -1598,7 +1598,7 @@ def wait_for_konflux_pipelinerun(Map params) {
     def component_name = params.component_name
     def trigger_time = params.trigger_time
     def commit_sha = params.commit_sha
-    def timeout_mins = 90
+    def timeout_mins = 240
     def poll_interval_secs = 60
 
     // Login once before the polling loop
