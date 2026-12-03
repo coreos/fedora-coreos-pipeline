@@ -1704,7 +1704,10 @@ def wait_for_konflux_pipelinerun(Map params) {
         if (pr_data.status == "Timeout") {
             report_konflux_failure("Timeout waiting for Konflux Snapshot after ${timeout_mins} minutes")
         } else if (pr_data.status == "Failed") {
-            report_konflux_failure("Konflux PipelineRun ${pipelinerun_name} failed: ${pr_data.reason} - ${pr_data.message}")
+            report_konflux_failure(
+                "Konflux PipelineRun ${pipelinerun_name} failed: ${pr_data.reason} - ${pr_data.message}",
+                describe_failed_konflux_pipelinerun(konflux_config, pipelinerun_name)
+            )
         } else if (pr_data.status == "NotFound") {
             // The PipelineRun may have succeeded and been garbage collected
             echo "PipelineRun ${pipelinerun_name} disappeared, checking for Snapshot..."
@@ -1818,6 +1821,44 @@ def wait_for_konflux_pipelinerun(Map params) {
 def report_konflux_failure(summary, details = "") {
     echo(details ? "${summary}\n${details}" : summary)
     error(summary)
+}
+
+// Describe the failed TaskRuns of a Konflux PipelineRun.
+//
+// Must be called while logged into the Konflux cluster.
+//
+// Parameters:
+//   konflux_config:    map -- Konflux configuration (namespace)
+//   pipelinerun_name:  string -- Name of the PipelineRun
+//
+// Returns a multi-line string.
+def describe_failed_konflux_pipelinerun(konflux_config, pipelinerun_name) {
+    def failed_tasks = ""
+    withEnv([
+        "KUBECONFIG=${KONFLUX_KUBECONFIG}",
+        "KONFLUX_NAMESPACE=${konflux_config.namespace}",
+        "PIPELINERUN=${pipelinerun_name}",
+    ]) {
+        failed_tasks = shwrapCapture('''
+            oc get taskruns \
+                --namespace="${KONFLUX_NAMESPACE}" \
+                --selector="tekton.dev/pipelineRun=${PIPELINERUN}" \
+                --output=json | \
+            jq -r '
+                .items[]
+                | (.status.conditions // [] | map(select(.type == "Succeeded")) | .[0]) as $cond
+                | select($cond.status == "False")
+                | "\\(.metadata.labels["tekton.dev/pipelineTask"] // .metadata.name): \\($cond.reason) - \\($cond.message)"
+            ' || true
+        ''')
+    }
+
+    def lines = []
+    if (failed_tasks) {
+        lines += "Failed tasks:"
+        lines += failed_tasks.split('\n').collect { "  ${it}" }
+    }
+    return lines.join("\n")
 }
 
 return this
