@@ -108,6 +108,11 @@ clouds:
     skipped_regions:
       - me-central-1
       - me-south-1
+      # Replication to these newly added regions fails with AuthFailure
+      # for the FCOS account; remove them once
+      # https://forge.fedoraproject.org/infra/tickets/issues/13720 is complete.
+      - me-west-1
+      - sa-west-1
   azure:
     test_resource_group: fedora-coreos-testing
     test_storage_account: fedoracoreostesting
