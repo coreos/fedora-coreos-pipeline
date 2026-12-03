@@ -1702,9 +1702,9 @@ def wait_for_konflux_pipelinerun(Map params) {
         def pipelinerun_name = pr_data.name
 
         if (pr_data.status == "Timeout") {
-            error("Timeout waiting for Konflux Snapshot after ${timeout_mins} minutes")
+            report_konflux_failure("Timeout waiting for Konflux Snapshot after ${timeout_mins} minutes")
         } else if (pr_data.status == "Failed") {
-            error("PipelineRun ${pipelinerun_name} failed: ${pr_data.reason} - ${pr_data.message}")
+            report_konflux_failure("Konflux PipelineRun ${pipelinerun_name} failed: ${pr_data.reason} - ${pr_data.message}")
         } else if (pr_data.status == "NotFound") {
             // The PipelineRun may have succeeded and been garbage collected
             echo "PipelineRun ${pipelinerun_name} disappeared, checking for Snapshot..."
@@ -1788,11 +1788,11 @@ def wait_for_konflux_pipelinerun(Map params) {
         def name = snapshot_data.name
 
         if (snapshot_data.status == "Timeout") {
-            error("Timeout waiting for Konflux Snapshot after ${timeout_mins} minutes")
+            report_konflux_failure("Timeout waiting for Konflux Snapshot after ${timeout_mins} minutes")
         } else if (snapshot_data.status == "NotFound") {
-            error("PipelineRun ${pipelinerun_name} disappeared and no Snapshot was found")
+            report_konflux_failure("PipelineRun ${pipelinerun_name} disappeared and no Snapshot was found")
         } else if (snapshot_data.status == "Failed") {
-            error("Snapshot ${name} failed: ${snapshot_data.reason}")
+            report_konflux_failure("Konflux Snapshot ${name} failed: ${snapshot_data.reason}")
         }
 
         echo "Snapshot ${name} completed successfully"
@@ -1805,6 +1805,19 @@ def wait_for_konflux_pipelinerun(Map params) {
         ]
     }
     return result
+}
+
+// Report a Konflux failure and abort.
+//
+// Echo the failure before raising the error so that it shows up as the last
+// step of the stage in the Jenkins UI, instead of the last progress message.
+//
+// Parameters:
+//   summary:  string -- One-line description of the failure
+//   details:  string -- Additional details to echo (optional)
+def report_konflux_failure(summary, details = "") {
+    echo(details ? "${summary}\n${details}" : summary)
+    error(summary)
 }
 
 return this
