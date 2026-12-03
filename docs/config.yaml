@@ -376,6 +376,8 @@ konflux:
   # OPTIONAL: Proxy domain for image access (replaces quay.io in image URLs)
   # Used when images require authenticated access through a proxy.
   proxy_domain: image-rbac-proxy.apps.kflux-p01.p1.openshiftapps.com
+  # OPTIONAL: Konflux UI URL, used to link to the failed PipelineRuns
+  ui_url: https://konflux-ui.apps.kflux-fedora-01.84db.p1.openshiftapps.com
 
 # OPTIONAL: Node image keys
 ocp_node_builds:
