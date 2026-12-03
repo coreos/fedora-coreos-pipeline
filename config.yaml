@@ -143,3 +143,4 @@ konflux:
   kubearchive_url: https://kubearchive-api-server-product-kubearchive.apps.kflux-fedora-01.84db.p1.openshiftapps.com
   namespace: coreos-tenant
   token_credential: konflux-bot-0
+  ui_url: https://konflux-ui.apps.kflux-fedora-01.84db.p1.openshiftapps.com

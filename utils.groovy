@@ -1671,7 +1671,8 @@ def wait_for_konflux_pipelinerun(Map params) {
                                 end
                             ),
                             reason: (.status.conditions // [] | map(select(.type == "Succeeded")) | .[0].reason // "Unknown"),
-                            message: (.status.conditions // [] | map(select(.type == "Succeeded")) | .[0].message // "")
+                            message: (.status.conditions // [] | map(select(.type == "Succeeded")) | .[0].message // ""),
+                            application: .metadata.labels["appstudio.openshift.io/application"]
                         }
                     ') || pr=$(jq -nc --arg name "${pipelinerun}" '{name: $name, status: "NotFound"}')
                     status=$(jq -r .status <<< "${pr}")
@@ -1706,7 +1707,7 @@ def wait_for_konflux_pipelinerun(Map params) {
         } else if (pr_data.status == "Failed") {
             report_konflux_failure(
                 "Konflux PipelineRun ${pipelinerun_name} failed: ${pr_data.reason} - ${pr_data.message}",
-                describe_failed_konflux_pipelinerun(konflux_config, pipelinerun_name)
+                describe_failed_konflux_pipelinerun(konflux_config, pr_data.application, pipelinerun_name)
             )
         } else if (pr_data.status == "NotFound") {
             // The PipelineRun may have succeeded and been garbage collected
@@ -1750,7 +1751,8 @@ def wait_for_konflux_pipelinerun(Map params) {
                                 .spec.components[]
                                 | select(.name == $component)
                                 | .containerImage
-                              )
+                              ),
+                              application: .spec.application
                             }
                           end
                     ')
@@ -1795,7 +1797,11 @@ def wait_for_konflux_pipelinerun(Map params) {
         } else if (snapshot_data.status == "NotFound") {
             report_konflux_failure("PipelineRun ${pipelinerun_name} disappeared and no Snapshot was found")
         } else if (snapshot_data.status == "Failed") {
-            report_konflux_failure("Konflux Snapshot ${name} failed: ${snapshot_data.reason}")
+            def url = konflux_ui_url(konflux_config, snapshot_data.application, "snapshots/${name}/pipelineruns")
+            report_konflux_failure(
+                "Konflux Snapshot ${name} failed: ${snapshot_data.reason}",
+                url ? "See the integration test PipelineRuns at ${url}" : ""
+            )
         }
 
         echo "Snapshot ${name} completed successfully"
@@ -1823,16 +1829,18 @@ def report_konflux_failure(summary, details = "") {
     error(summary)
 }
 
-// Describe the failed TaskRuns of a Konflux PipelineRun.
+// Describe the failed TaskRuns of a Konflux PipelineRun, along with a link
+// to the PipelineRun in the Konflux UI if `ui_url` is configured.
 //
 // Must be called while logged into the Konflux cluster.
 //
 // Parameters:
-//   konflux_config:    map -- Konflux configuration (namespace)
+//   konflux_config:    map -- Konflux configuration (namespace, ui_url)
+//   application:       string -- Name of the Konflux application
 //   pipelinerun_name:  string -- Name of the PipelineRun
 //
 // Returns a multi-line string.
-def describe_failed_konflux_pipelinerun(konflux_config, pipelinerun_name) {
+def describe_failed_konflux_pipelinerun(konflux_config, application, pipelinerun_name) {
     def failed_tasks = ""
     withEnv([
         "KUBECONFIG=${KONFLUX_KUBECONFIG}",
@@ -1858,7 +1866,27 @@ def describe_failed_konflux_pipelinerun(konflux_config, pipelinerun_name) {
         lines += "Failed tasks:"
         lines += failed_tasks.split('\n').collect { "  ${it}" }
     }
+    def url = konflux_ui_url(konflux_config, application, "pipelineruns/${pipelinerun_name}")
+    if (url) {
+        lines += "See ${url}"
+    }
     return lines.join("\n")
+}
+
+// Build the URL of a page of a Konflux application in the Konflux UI.
+//
+// Parameters:
+//   konflux_config:  map -- Konflux configuration (namespace, ui_url)
+//   application:     string -- Name of the Konflux application
+//   path:            string -- Path of the page relative to the application
+//
+// Returns the URL, or an empty string if `ui_url` is not configured.
+def konflux_ui_url(konflux_config, application, path) {
+    if (!konflux_config.ui_url || !application) {
+        return ""
+    }
+    def ui_url = konflux_config.ui_url.replaceAll('/+$', '')
+    return "${ui_url}/ns/${konflux_config.namespace}/applications/${application}/${path}"
 }
 
 return this
