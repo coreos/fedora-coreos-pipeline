@@ -1601,214 +1601,208 @@ def wait_for_konflux_pipelinerun(Map params) {
     def timeout_mins = 240
     def poll_interval_secs = 60
 
-    // Login once before the polling loop
+    // Login once before the polling loops
     ensure_konflux_login(konflux_config)
 
-    def result
-    def timeout_ms = timeout_mins * 60 * 1000
-    def start_time = System.currentTimeMillis()
-    def pipelinerun_name = params.pipelinerun_name ?: ""  // Will be set once discovered
-    def snapshot_name = ""     // Will be set once discovered
+    def start_time = System.currentTimeMillis().intdiv(1000)
+    def deadline = start_time + timeout_mins * 60
 
+    // Each polling loop runs in a single shell step which prints the
+    // progress, since the Jenkins UI stops displaying the steps of a stage
+    // after the first 100.
+    def result
     withEnv([
         "KUBECONFIG=${KONFLUX_KUBECONFIG}",
         "KONFLUX_NAMESPACE=${konflux_config.namespace}",
         "KONFLUX_COMPONENT=${component_name}",
         "TRIGGER_TIME=${trigger_time}",
         "COMMIT_SHA=${commit_sha}",
+        "START_TIME=${start_time}",
+        "DEADLINE=${deadline}",
+        "POLL_INTERVAL=${poll_interval_secs}",
+        "PIPELINERUN_NAME=${params.pipelinerun_name ?: ''}",
     ]) {
-        while (true) {
-            def elapsed = System.currentTimeMillis() - start_time
-            if (elapsed > timeout_ms) {
-                error("Timeout waiting for Konflux Snapshot after ${timeout_mins} minutes")
-            }
+        // Phase 1: wait for the PipelineRun to be created and to complete
+        def pr_json = shwrapCapture('''
+            pipelinerun="${PIPELINERUN_NAME}"
+            if [ -n "${pipelinerun}" ]; then
+                echo "Tracking PipelineRun: ${pipelinerun}" >&2
+            fi
+            while true; do
+                if [ -z "${pipelinerun}" ]; then
+                    # Since we annotate the component to trigger a build, we do not have
+                    # a strict identifier for the resulting PipelineRun. We must query it
+                    # using available information and limit the scope as much as possible.
+                    # Filter by:
+                    #   - component name
+                    #   - event-type: incoming (not push or pull-request)
+                    #   - type: build (not integration tests)
+                    #   - commit SHA
+                    #   - created after trigger_time
+                    pipelinerun=$(oc get pipelineruns \
+                        --namespace="${KONFLUX_NAMESPACE}" \
+                        --selector="appstudio.openshift.io/component=${KONFLUX_COMPONENT},pipelinesascode.tekton.dev/event-type=incoming,pipelines.appstudio.openshift.io/type=build,pipelinesascode.tekton.dev/sha=${COMMIT_SHA}" \
+                        --sort-by=.metadata.creationTimestamp \
+                        --output=json | \
+                    jq -er --arg trigger_time "${TRIGGER_TIME}" '
+                        [.items[] | select(.metadata.creationTimestamp >= $trigger_time)]
+                        | last
+                        | .metadata.name // ""
+                    ')
+                    if [ -n "${pipelinerun}" ]; then
+                        echo "Found PipelineRun: ${pipelinerun}" >&2
+                    fi
+                fi
 
-            def snapshot_data
-            if (snapshot_name == "") {
-                // Phase 1: Discovery - search for PipelineRun then Snapshot
-                if (pipelinerun_name == "") {
-                    // Step 1a: Find the PipelineRun by selector
-                    def pipelinerun_json = shwrapCapture('''
-                        # Get PipelineRuns for this component created after trigger_time
-                        # Since we annotate the component to trigger a build, we do not have
-                        # a strict identifier for the resulting PipelineRun. We must query it
-                        # using available information and limit the scope as much as possible.
-                        # Filter by:
-                        #   - component name
-                        #   - event-type: incoming (not push or pull-request)
-                        #   - type: build (not integration tests)
-                        #   - commit SHA
-                        oc get pipelineruns \
-                            --namespace="${KONFLUX_NAMESPACE}" \
-                            --selector="appstudio.openshift.io/component=${KONFLUX_COMPONENT},pipelinesascode.tekton.dev/event-type=incoming,pipelines.appstudio.openshift.io/type=build,pipelinesascode.tekton.dev/sha=${COMMIT_SHA}" \
-                            --sort-by=.metadata.creationTimestamp \
-                            --output=json | \
-                        jq -ec --arg trigger_time "${TRIGGER_TIME}" '
-                            [.items[] | select(.metadata.creationTimestamp >= $trigger_time)]
-                            | last
-                            | if . == null then
-                                {name: ""}
-                              else
-                                {name: .metadata.name}
-                              end
-                        '
-                    ''')
-                    def pipelinerun_data = readJSON(text: pipelinerun_json)
-
-                    if (pipelinerun_data.name != "") {
-                        pipelinerun_name = pipelinerun_data.name
-                        echo "Found PipelineRun: ${pipelinerun_name}"
-                    }
-                }
-
-                // Declare pr_data at a higher scope so it's accessible in the progress reporting block
-                def pr_data = [status: "Unknown"]
-
-                if (pipelinerun_name != "") {
-                    // Step 1b: Check PipelineRun status before looking for Snapshot
-                    def pr_json = shwrapCapture("""
-                        oc get pipelinerun/${pipelinerun_name} \
-                            --namespace="\${KONFLUX_NAMESPACE}" \
-                            --output=json 2>/dev/null | \\
-                        jq -ec '
-                            {
-                                name: .metadata.name,
-                                status: (
-                                    if .status.conditions == null then "Running"
-                                    elif any(.status.conditions[]; .type == "Succeeded" and .status == "True") then "Succeeded"
-                                    elif any(.status.conditions[]; .type == "Succeeded" and .status == "False") then "Failed"
-                                    elif any(.status.conditions[]; .type == "Succeeded" and .status == "Unknown" and .reason == "PipelineRunPending") then "Pending"
-                                    else "Running"
-                                    end
-                                ),
-                                reason: (.status.conditions // [] | map(select(.type == "Succeeded")) | .[0].reason // "Unknown"),
-                                message: (.status.conditions // [] | map(select(.type == "Succeeded")) | .[0].message // "")
-                            }
-                        ' || echo '{"name":"","status":"NotFound"}'
-                    """)
-                    pr_data = readJSON(text: pr_json)
-
-                    if (pr_data.status == "NotFound" || pr_data.name == "") {
-                        // PipelineRun disappeared - try to find Snapshot anyway
-                        // (it may have succeeded and been garbage collected)
-                        echo "PipelineRun ${pipelinerun_name} disappeared, checking for Snapshot..."
-                        def snapshot_json = shwrapCapture("""
-                            oc get snapshot \
-                                --namespace="\${KONFLUX_NAMESPACE}" \
-                                --selector="appstudio.openshift.io/build-pipelinerun=${pipelinerun_name}" \
-                                --output=json | \\
-                            jq -ec '
-                                .items[0]
-                                | if . == null then
-                                    {name: ""}
-                                  else
-                                    {name: .metadata.name}
-                                  end
-                            '
-                        """)
-                        snapshot_data = readJSON(text: snapshot_json)
-
-                        if (snapshot_data.name != "") {
-                            snapshot_name = snapshot_data.name
-                            echo "Found Snapshot: ${snapshot_name}"
-                        } else {
-                            error("PipelineRun ${pipelinerun_name} disappeared and no Snapshot was found")
+                status=""
+                if [ -n "${pipelinerun}" ]; then
+                    pr=$(oc get "pipelinerun/${pipelinerun}" \
+                        --namespace="${KONFLUX_NAMESPACE}" \
+                        --output=json 2>/dev/null | \
+                    jq -ec '
+                        {
+                            name: .metadata.name,
+                            status: (
+                                if .status.conditions == null then "Running"
+                                elif any(.status.conditions[]; .type == "Succeeded" and .status == "True") then "Succeeded"
+                                elif any(.status.conditions[]; .type == "Succeeded" and .status == "False") then "Failed"
+                                elif any(.status.conditions[]; .type == "Succeeded" and .status == "Unknown" and .reason == "PipelineRunPending") then "Pending"
+                                else "Running"
+                                end
+                            ),
+                            reason: (.status.conditions // [] | map(select(.type == "Succeeded")) | .[0].reason // "Unknown"),
+                            message: (.status.conditions // [] | map(select(.type == "Succeeded")) | .[0].message // "")
                         }
-                    } else if (pr_data.status == "Failed") {
-                        error("PipelineRun ${pipelinerun_name} failed: ${pr_data.reason} - ${pr_data.message}")
-                    } else if (pr_data.status == "Succeeded") {
-                        // Step 1c: Find the Snapshot associated with this PipelineRun
-                        def snapshot_json = shwrapCapture("""
-                            oc get snapshot \
-                                --namespace="\${KONFLUX_NAMESPACE}" \
-                                --selector="appstudio.openshift.io/build-pipelinerun=${pipelinerun_name}" \
-                                --output=json | \\
-                            jq -ec '
-                                .items[0]
-                                | if . == null then
-                                    {name: ""}
-                                  else
-                                    {name: .metadata.name}
-                                  end
-                            '
-                        """)
-                        snapshot_data = readJSON(text: snapshot_json)
+                    ') || pr=$(jq -nc --arg name "${pipelinerun}" '{name: $name, status: "NotFound"}')
+                    status=$(jq -r .status <<< "${pr}")
+                    case "${status}" in
+                        Succeeded|Failed|NotFound)
+                            echo "${pr}"
+                            exit 0
+                            ;;
+                    esac
+                fi
 
-                        if (snapshot_data.name != "") {
-                            snapshot_name = snapshot_data.name
-                            echo "Found Snapshot: ${snapshot_name}"
-                        }
-                    }
-                    // else: still Running, will continue polling
-                }
+                if [ "$(date +%s)" -ge "${DEADLINE}" ]; then
+                    jq -nc --arg name "${pipelinerun}" '{name: $name, status: "Timeout"}'
+                    exit 0
+                fi
+                elapsed_mins=$(( ($(date +%s) - START_TIME) / 60 ))
+                if [ -z "${pipelinerun}" ]; then
+                    echo "Waiting for PipelineRun to be created... (${elapsed_mins}m elapsed)" >&2
+                elif [ "${status}" = "Pending" ]; then
+                    echo "PipelineRun ${pipelinerun} is queued (Konflux is waiting for resources)... (${elapsed_mins}m elapsed)" >&2
+                else
+                    echo "Waiting for PipelineRun ${pipelinerun} to complete... (${elapsed_mins}m elapsed)" >&2
+                fi
+                sleep "${POLL_INTERVAL}"
+            done
+        ''')
+        def pr_data = readJSON(text: pr_json)
+        def pipelinerun_name = pr_data.name
 
-                // Still in discovery phase, show progress
-                if (snapshot_name == "") {
-                    def elapsed_mins = String.format('%.1f', elapsed / 60000.0)
-                    if (pipelinerun_name != "") {
-                        if (pr_data.status == "Pending") {
-                            echo "PipelineRun ${pipelinerun_name} is queued (Konflux is waiting for resources)... (${elapsed_mins}m elapsed)"
-                        } else {
-                            echo "Waiting for PipelineRun ${pipelinerun_name} to complete... (${elapsed_mins}m elapsed)"
-                        }
-                    } else {
-                        echo "Waiting for PipelineRun to be created... (${elapsed_mins}m elapsed)"
-                    }
-                    sleep(poll_interval_secs)
-                    continue
-                }
-            }
-
-            // Phase 2: Tracking - get the specific Snapshot by name
-            def snapshot_json = shwrapCapture("""
-                oc get snapshot/${snapshot_name} \
-                    --namespace="\${KONFLUX_NAMESPACE}" \
-                    --output=json | \\
-                jq -ec --arg component "${component_name}" '
-                    {
-                      name: .metadata.name,
-                      status: (
-                        if .status.conditions == null then "running"
-                        elif any(.status.conditions[]; .type == "AppStudioTestSucceeded" and .status == "True") then "Succeeded"
-                        elif any(.status.conditions[]; .type == "AppStudioTestSucceeded" and .status == "False") then "Failed"
-                        else "running"
-                        end
-                      ),
-                      reason: (
-                        .status.conditions // [] | map(select(.type == "AppStudioTestSucceeded")) | .[0].reason // "Unknown"
-                      ),
-                      commit_sha: .metadata.annotations["build.appstudio.redhat.com/commit_sha"],
-                      container_image: (
-                        .spec.components[]
-                        | select(.name == \$component)
-                        | .containerImage
-                      )
-                    }
-                '
-            """)
-            snapshot_data = readJSON(text: snapshot_json)
-
-            def status = snapshot_data.status
-            def name = snapshot_data.name
-
-            if (status == "Succeeded") {
-                echo "Snapshot ${name} completed successfully"
-                result = [
-                    name: snapshot_data.name,
-                    container_image: snapshot_data.container_image,
-                    commit_sha: snapshot_data.commit_sha,
-                    status: snapshot_data.status,
-                    reason: snapshot_data.reason
-                ]
-                break
-            } else if (status == "Failed") {
-                error("Snapshot ${name} failed: ${snapshot_data.reason}")
-            } else {
-                def elapsed_mins = String.format('%.1f', elapsed / 60000.0)
-                echo "Waiting for Snapshot ${name}... (${elapsed_mins}m elapsed, status: ${status})"
-                sleep(poll_interval_secs)
-            }
+        if (pr_data.status == "Timeout") {
+            error("Timeout waiting for Konflux Snapshot after ${timeout_mins} minutes")
+        } else if (pr_data.status == "Failed") {
+            error("PipelineRun ${pipelinerun_name} failed: ${pr_data.reason} - ${pr_data.message}")
+        } else if (pr_data.status == "NotFound") {
+            // The PipelineRun may have succeeded and been garbage collected
+            echo "PipelineRun ${pipelinerun_name} disappeared, checking for Snapshot..."
         }
+
+        // Phase 2: wait for the Snapshot of the PipelineRun to be created
+        // and validated. If the PipelineRun disappeared, its Snapshot must
+        // already exist.
+        def snapshot_json
+        withEnv([
+            "PIPELINERUN=${pipelinerun_name}",
+            "WAIT_FOR_CREATION=${pr_data.status == 'Succeeded' ? 1 : 0}",
+        ]) {
+            snapshot_json = shwrapCapture('''
+                found=0
+                while true; do
+                    snapshot=$(oc get snapshots \
+                        --namespace="${KONFLUX_NAMESPACE}" \
+                        --selector="appstudio.openshift.io/build-pipelinerun=${PIPELINERUN}" \
+                        --output=json | \
+                    jq -ec --arg component "${KONFLUX_COMPONENT}" '
+                        .items[0]
+                        | if . == null then
+                            {name: "", status: "NotFound"}
+                          else
+                            {
+                              name: .metadata.name,
+                              status: (
+                                if .status.conditions == null then "Running"
+                                elif any(.status.conditions[]; .type == "AppStudioTestSucceeded" and .status == "True") then "Succeeded"
+                                elif any(.status.conditions[]; .type == "AppStudioTestSucceeded" and .status == "False") then "Failed"
+                                else "Running"
+                                end
+                              ),
+                              reason: (
+                                .status.conditions // [] | map(select(.type == "AppStudioTestSucceeded")) | .[0].reason // "Unknown"
+                              ),
+                              commit_sha: .metadata.annotations["build.appstudio.redhat.com/commit_sha"],
+                              container_image: (
+                                .spec.components[]
+                                | select(.name == $component)
+                                | .containerImage
+                              )
+                            }
+                          end
+                    ')
+                    name=$(jq -r .name <<< "${snapshot}")
+                    status=$(jq -r .status <<< "${snapshot}")
+                    if [ "${status}" != "NotFound" ] && [ "${found}" = 0 ]; then
+                        echo "Found Snapshot: ${name}" >&2
+                        found=1
+                    fi
+                    case "${status}" in
+                        Succeeded|Failed)
+                            echo "${snapshot}"
+                            exit 0
+                            ;;
+                        NotFound)
+                            if [ "${WAIT_FOR_CREATION}" != 1 ]; then
+                                echo "${snapshot}"
+                                exit 0
+                            fi
+                            ;;
+                    esac
+
+                    if [ "$(date +%s)" -ge "${DEADLINE}" ]; then
+                        jq -nc --arg name "${name}" '{name: $name, status: "Timeout"}'
+                        exit 0
+                    fi
+                    elapsed_mins=$(( ($(date +%s) - START_TIME) / 60 ))
+                    if [ "${status}" = "NotFound" ]; then
+                        echo "Waiting for the Snapshot of PipelineRun ${PIPELINERUN} to be created... (${elapsed_mins}m elapsed)" >&2
+                    else
+                        echo "Waiting for Snapshot ${name}... (${elapsed_mins}m elapsed, status: ${status})" >&2
+                    fi
+                    sleep "${POLL_INTERVAL}"
+                done
+            ''')
+        }
+        def snapshot_data = readJSON(text: snapshot_json)
+        def name = snapshot_data.name
+
+        if (snapshot_data.status == "Timeout") {
+            error("Timeout waiting for Konflux Snapshot after ${timeout_mins} minutes")
+        } else if (snapshot_data.status == "NotFound") {
+            error("PipelineRun ${pipelinerun_name} disappeared and no Snapshot was found")
+        } else if (snapshot_data.status == "Failed") {
+            error("Snapshot ${name} failed: ${snapshot_data.reason}")
+        }
+
+        echo "Snapshot ${name} completed successfully"
+        result = [
+            name: snapshot_data.name,
+            container_image: snapshot_data.container_image,
+            commit_sha: snapshot_data.commit_sha,
+            status: snapshot_data.status,
+            reason: snapshot_data.reason
+        ]
     }
     return result
 }
