@@ -1624,7 +1624,7 @@ def wait_for_konflux_pipelinerun(Map params) {
     ]) {
         // Phase 1: wait for the PipelineRun to be created and to complete
         def pr_json = shwrapCapture('''
-            pipelinerun="${PIPELINERUN_NAME}"
+            pipelinerun="${PIPELINERUN_NAME:-}"
             if [ -n "${pipelinerun}" ]; then
                 echo "Tracking PipelineRun: ${pipelinerun}" >&2
             fi
