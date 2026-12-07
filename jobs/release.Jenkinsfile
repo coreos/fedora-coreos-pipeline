@@ -166,6 +166,26 @@ lock(resource: locks.remove(0).resource, extra: locks) {
             """)
         }
 
+        def missing_arches = false
+        def builtarches = shwrapCapture("""
+                          cosa shell -- cat builds/builds.json | \
+                              jq -r '.builds | map(select(.id == \"${params.VERSION}\"))[].arches[]'
+                          """).split() as Set
+        assert builtarches.contains("x86_64"): "The x86_64 architecture was not in builtarches."
+        if (!builtarches.containsAll(basearches)) {
+            if (params.ALLOW_MISSING_ARCHES) {
+                warn("Some requested architectures did not successfully build!")
+                basearches = builtarches.intersect(basearches)
+                missing_arches = true
+            } else {
+                echo "ERROR: Some requested architectures did not successfully build"
+                echo "ERROR: Detected built architectures: $builtarches"
+                echo "ERROR: Requested base architectures: $basearches"
+                currentBuild.result = 'FAILURE'
+                return
+            }
+        }
+
         if (params.KONFLUX_SNAPSHOT) {
             stage('Konflux Release') {
                 if (!konflux.api_url || !konflux.token_credential || !konflux.namespace) {
@@ -257,26 +277,6 @@ lock(resource: locks.remove(0).resource, extra: locks) {
                         }
                     }
                 }
-            }
-        }
-
-        def missing_arches = false
-        def builtarches = shwrapCapture("""
-                          cosa shell -- cat builds/builds.json | \
-                              jq -r '.builds | map(select(.id == \"${params.VERSION}\"))[].arches[]'
-                          """).split() as Set
-        assert builtarches.contains("x86_64"): "The x86_64 architecture was not in builtarches."
-        if (!builtarches.containsAll(basearches)) {
-            if (params.ALLOW_MISSING_ARCHES) {
-                warn("Some requested architectures did not successfully build!")
-                basearches = builtarches.intersect(basearches)
-                missing_arches = true
-            } else {
-                echo "ERROR: Some requested architectures did not successfully build"
-                echo "ERROR: Detected built architectures: $builtarches"
-                echo "ERROR: Requested base architectures: $basearches"
-                currentBuild.result = 'FAILURE'
-                return
             }
         }
 
