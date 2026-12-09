@@ -1244,17 +1244,18 @@ def ensure_konflux_login(konflux_config) {
 
 // Get the validated Konflux Snapshot to import for a component.
 //
-// Reuse the latest one built from a push, unless a newer build is in
-// progress, in which case wait for it. Trigger a build of the branch HEAD
-// if `force` is set, if there is no Snapshot yet, or if the latest build
-// failed. In the latter case, rebuilding the HEAD is equivalent to retrying
-// the failed build: had any later commit touched files relevant to the
-// component, it would have triggered a newer on-push build, so the
-// component's files are identical in both commits.
+// Reuse the latest one built from a push to the source config branch,
+// unless a newer build is in progress, in which case wait for it. Trigger
+// a build of the branch HEAD if `force` is set, if there is no Snapshot
+// yet, or if the latest build failed. In the latter case, rebuilding the
+// HEAD is equivalent to retrying the failed build: had any later commit
+// touched files relevant to the component, it would have triggered a newer
+// on-push build, so the component's files are identical in both commits.
 //
 // Parameters:
 //   konflux_config:  map -- Konflux configuration (api_url, kubearchive_url, namespace, token_credential)
 //   component_name:  string -- Name of the Konflux component
+//   branch:          string -- Source config branch name
 //   head_commit:     string -- Source config branch HEAD commit SHA
 //   force:           boolean -- Always trigger a build of the HEAD (optional)
 //
@@ -1265,6 +1266,7 @@ def ensure_konflux_login(konflux_config) {
 def get_konflux_snapshot(Map params) {
     def konflux_config = params.konflux_config
     def component_name = params.component_name
+    def branch = params.branch
     def head_commit = params.head_commit
 
     if (params.force) {
@@ -1278,7 +1280,8 @@ def get_konflux_snapshot(Map params) {
 
     def ref_snapshot = find_latest_validated_push_snapshot(
         konflux_config: konflux_config,
-        component_name: component_name
+        component_name: component_name,
+        branch: branch
     )
     if (!ref_snapshot.found) {
         echo "No validated Konflux snapshot yet: triggering a Konflux build of ${head_commit}"
@@ -1292,6 +1295,7 @@ def get_konflux_snapshot(Map params) {
     def latest_run = find_latest_push_pipelinerun(
         konflux_config: konflux_config,
         component_name: component_name,
+        branch: branch,
         since: ref_snapshot.timestamp,
         exclude: ref_snapshot.build_pipelinerun
     )
@@ -1341,9 +1345,16 @@ def trigger_and_wait_for_konflux_build(Map params) {
 // from a push (or from a manual `incoming` trigger) reflects the latest
 // relevant source config content for the component.
 //
+// Several branches may build the same component (e.g. during stream branching
+// preparation). The `branch` parameter ensures we only consider Snapshots
+// targeting the right branch, so that the pipecfg remains the source of truth:
+// builds from the new branch are only picked up once `source_config_ref` is
+// updated to point to it.
+//
 // Parameters:
 //   konflux_config:  map -- Konflux configuration (api_url, kubearchive_url, namespace, token_credential)
 //   component_name:  string -- Name of the Konflux component
+//   branch:          string -- Source config branch name
 //
 // Returns a map with:
 //   - found:             boolean -- true if a validated snapshot exists
@@ -1357,6 +1368,7 @@ def trigger_and_wait_for_konflux_build(Map params) {
 def find_latest_validated_push_snapshot(Map params) {
     def konflux_config = params.konflux_config
     def component_name = params.component_name
+    def branch = params.branch
 
     ensure_konflux_login(konflux_config)
 
@@ -1366,15 +1378,18 @@ def find_latest_validated_push_snapshot(Map params) {
         "KUBECTL_PLUGIN_KA_HOST=${konflux_config.kubearchive_url}",
         "KONFLUX_NAMESPACE=${konflux_config.namespace}",
         "KONFLUX_COMPONENT=${component_name}",
+        "KONFLUX_BRANCH=${branch}",
     ]) {
         def snapshot_json = shwrapCapture('''
             oc get snapshots \
                 --namespace="${KONFLUX_NAMESPACE}" \
                 --selector="appstudio.openshift.io/component=${KONFLUX_COMPONENT},pac.test.appstudio.openshift.io/event-type in (push,incoming)" \
                 --output=json | \
-            jq -ec --arg component "${KONFLUX_COMPONENT}" '
+            jq -ec --arg component "${KONFLUX_COMPONENT}" --arg branch "${KONFLUX_BRANCH}" '
                 # Filter for validated snapshots (AppStudioTestSucceeded: True)
+                # targeting the source config branch
                 [.items[] | select(
+                    .metadata.annotations["build.appstudio.redhat.com/target_branch"] == $branch and
                     .status.conditions != null and
                     any(.status.conditions[]; .type == "AppStudioTestSucceeded" and .status == "True")
                 )]
@@ -1418,9 +1433,9 @@ def find_latest_validated_push_snapshot(Map params) {
     }
 
     if (result.found) {
-        echo "Found latest validated Konflux snapshot: ${result.name} for commit ${result.commit_sha}"
+        echo "Found latest validated Konflux snapshot: ${result.name} for commit ${result.commit_sha} on branch ${branch}"
     } else {
-        echo "No validated Konflux snapshot found for component ${component_name}"
+        echo "No validated Konflux snapshot found for component ${component_name} on branch ${branch}"
     }
 
     return result
@@ -1439,6 +1454,7 @@ def find_latest_validated_push_snapshot(Map params) {
 // Parameters:
 //   konflux_config:  map -- Konflux configuration (api_url, kubearchive_url, namespace, token_credential)
 //   component_name:  string -- Name of the Konflux component
+//   branch:          string -- Source config branch name
 //   since:           string -- ISO timestamp; only PipelineRuns created after it are considered
 //   exclude:         string -- Name of a PipelineRun to ignore (optional)
 //
@@ -1453,6 +1469,7 @@ def find_latest_validated_push_snapshot(Map params) {
 def find_latest_push_pipelinerun(Map params) {
     def konflux_config = params.konflux_config
     def component_name = params.component_name
+    def branch = params.branch
     def since = params.since
     def exclude = params.exclude ?: ""
 
@@ -1464,6 +1481,7 @@ def find_latest_push_pipelinerun(Map params) {
         "KUBECTL_PLUGIN_KA_HOST=${konflux_config.kubearchive_url}",
         "KONFLUX_NAMESPACE=${konflux_config.namespace}",
         "KONFLUX_COMPONENT=${component_name}",
+        "KONFLUX_BRANCH=${branch}",
         "SINCE=${since}",
         "EXCLUDE=${exclude}",
     ]) {
@@ -1482,9 +1500,10 @@ def find_latest_push_pipelinerun(Map params) {
                 esac
             fi
             echo "${pipelineruns}" | \
-            jq -ec --arg since "${SINCE}" --arg exclude "${EXCLUDE}" '
+            jq -ec --arg since "${SINCE}" --arg exclude "${EXCLUDE}" --arg branch "${KONFLUX_BRANCH}" '
                 # `--after` only filters the archived PipelineRuns
                 [.items[] | select(
+                    .metadata.annotations["build.appstudio.redhat.com/target_branch"] == $branch and
                     .metadata.creationTimestamp > $since and
                     .metadata.name != $exclude
                 )]
@@ -1531,9 +1550,9 @@ def find_latest_push_pipelinerun(Map params) {
     }
 
     if (result.found) {
-        echo "Found latest Konflux build PipelineRun: ${result.name} for commit ${result.commit_sha} (status: ${result.status})"
+        echo "Found latest Konflux build PipelineRun: ${result.name} for commit ${result.commit_sha} on branch ${branch} (status: ${result.status})"
     } else {
-        echo "No Konflux build PipelineRun found for component ${component_name} since ${since}"
+        echo "No Konflux build PipelineRun found for component ${component_name} on branch ${branch} since ${since}"
     }
 
     return result

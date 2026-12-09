@@ -78,10 +78,14 @@ streams:
       import_oci_image: quay.io/coreos-devel/fedora-coreos:rawhide
       # OPTIONAL: Build in Konflux and import the resulting image.
       # Pull already existing builds from Konflux or wait for in-flight builds.
+      # Only Snapshots and PipelineRuns targeting the stream's `source_config_ref`
+      # branch are considered, so that the pipecfg remains the source of truth
+      # during stream branching: builds from the new branch are only picked up
+      # once `source_config_ref` is updated to point to it.
       # Triggers a fresh build in Konflux if :
       #   - FORCE is set
-      #   - no available snapshot for the component exist
-      #   - the latest PipelineRun/build failed
+      #   - no available snapshot for the component exist on the branch
+      #   - the latest PipelineRun/build on the branch failed
       # Requires `konflux_application` to be set and top-level `konflux` config.
       # Default: false
       build_in_konflux: true

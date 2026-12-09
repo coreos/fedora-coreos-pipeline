@@ -219,6 +219,7 @@ lock(resource: "build-${params.STREAM}") {
                 def snapshot = pipeutils.get_konflux_snapshot(
                     konflux_config: konflux,
                     component_name: stream_info.konflux_application,
+                    branch: ref,
                     head_commit: src_config_commit,
                     force: params.FORCE
                 )
