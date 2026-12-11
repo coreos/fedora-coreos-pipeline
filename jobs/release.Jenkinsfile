@@ -536,7 +536,7 @@ lock(resource: locks.remove(0).resource, extra: locks) {
                     robosignatory --s3-sigstore ${s3_sigs_dir} \
                     --aws-config-file \${AWS_BUILD_UPLOAD_CONFIG} \
                     --extra-fedmsg-keys stream=${params.STREAM} \
-                    --oci --gpgkeypath /etc/pki/rpm-gpg \
+                    --oci \
                     --fedmsg-conf=\${FEDORA_MESSAGING_CONF}
                 """)
             }
