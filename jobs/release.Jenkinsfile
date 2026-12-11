@@ -188,7 +188,8 @@ lock(resource: locks.remove(0).resource, extra: locks) {
 
         if (params.KONFLUX_SNAPSHOT) {
             stage('Konflux Release') {
-                if (!konflux.api_url || !konflux.token_credential || !konflux.namespace) {
+                if (!konflux.api_url || !konflux.token_credential || !konflux.namespace ||
+                        !stream_info.konflux_application) {
                     error("Missing Konflux configuration.")
                 }
 
@@ -209,7 +210,16 @@ lock(resource: locks.remove(0).resource, extra: locks) {
                             oc get snapshot ${KONFLUX_SNAPSHOT} --namespace="${KONFLUX_NAMESPACE}" -o json
                         ''')
                         def snapshot = readJSON(text: snapshot_json)
-                        def container_image = snapshot.spec.components[0].containerImage
+                        // The Snapshot holds every component of the application
+                        // (e.g. `disk-images-<stream>`). The component holding the
+                        // container image has the same name as the Konflux application.
+                        def component = snapshot.spec.components.find { c ->
+                            c.name == stream_info.konflux_application
+                        }
+                        if (!component) {
+                            error("Component ${stream_info.konflux_application} not found in Konflux Snapshot ${params.KONFLUX_SNAPSHOT}")
+                        }
+                        def container_image = component.containerImage
                         env.KONFLUX_APPLICATION = snapshot.spec.application
 
                         // Get image access configuration (with optional proxy)
